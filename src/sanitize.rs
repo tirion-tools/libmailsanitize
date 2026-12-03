@@ -21,7 +21,7 @@ use std::rc::Rc;
 use lol_html::{RewriteStrSettings, element, rewrite_str, text};
 
 use crate::color::parse_attr_color;
-use crate::css::{sanitize_style_attr, sanitize_stylesheet};
+use crate::css::{sanitize_link_style_attr, sanitize_style_attr, sanitize_stylesheet};
 use crate::text::url_as_parsed;
 
 #[derive(Default)]
@@ -119,6 +119,7 @@ fn builder() -> ammonia::Builder<'static> {
             }
         }
         (_, "href") => map_href(value).map(Cow::Owned),
+        ("a", "style") => sanitize_link_style_attr(value).map(Cow::Owned),
         (_, "style") => sanitize_style_attr(value).map(Cow::Owned),
         _ => Some(Cow::Borrowed(value)),
     });

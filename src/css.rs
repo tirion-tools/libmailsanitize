@@ -6,12 +6,15 @@ use std::convert::Infallible;
 use lightningcss::declaration::DeclarationBlock;
 use lightningcss::properties::Property;
 use lightningcss::properties::custom::{CustomPropertyName, Token, TokenList, TokenOrValue};
+use lightningcss::properties::font::FontSize;
 use lightningcss::rules::{CssRule, CssRuleList};
 use lightningcss::selector::{Component, PseudoClass, SelectorList};
 use lightningcss::stylesheet::{ParserOptions, PrinterOptions, StyleAttribute, StyleSheet};
 use lightningcss::traits::{Parse, ToCss};
 use lightningcss::values::color::{CssColor, RGBA};
 use lightningcss::values::image::Image;
+use lightningcss::values::length::LengthValue;
+use lightningcss::values::percentage::DimensionPercentage;
 use lightningcss::values::url::Url;
 use lightningcss::visit_types;
 use lightningcss::visitor::{Visit, VisitTypes, Visitor};
@@ -144,34 +147,100 @@ const DENIED_PROPERTIES: &[&str] = &[
     "transition",
     "cursor",
     "content",
+    "transform",
+    "scale",
+    "translate",
+    "rotate",
+    "clip",
+    "user-select",
+    "pointer-events",
 ];
 
 /// Rewrites inline image URLs to their resource reference (`crate::sanitize::map_css_url`) and
-/// flags any other URL, and every `image-set()`: lightningcss's visitor skips the images of an
-/// image set, so neither its `url()` nor its string sources (`image-set("data:…" 1x)`) would be
-/// checked.
-struct UrlCheck {
-    unsafe_url: bool,
+/// flags any other URL, every `image-set()`, and any viewport-relative length (`vw`/`vh`/…):
+/// - lightningcss's visitor skips the images of an image set, so neither its `url()` nor its
+///   string sources (`image-set("data:…" 1x)`) would be checked;
+/// - viewport-relative units let an element (in particular an `<a>` overlay) cover the whole
+///   reader viewport regardless of content size.
+struct SafetyCheck {
+    unsafe_prop: bool,
+    max_px: Option<f32>,
 }
 
-impl<'i> Visitor<'i> for UrlCheck {
+fn is_viewport_length(l: &LengthValue) -> bool {
+    matches!(
+        l,
+        LengthValue::Vw(_)
+            | LengthValue::Vh(_)
+            | LengthValue::Vi(_)
+            | LengthValue::Vb(_)
+            | LengthValue::Vmin(_)
+            | LengthValue::Vmax(_)
+            | LengthValue::Svw(_)
+            | LengthValue::Svh(_)
+            | LengthValue::Svi(_)
+            | LengthValue::Svb(_)
+            | LengthValue::Svmin(_)
+            | LengthValue::Svmax(_)
+            | LengthValue::Lvw(_)
+            | LengthValue::Lvh(_)
+            | LengthValue::Lvi(_)
+            | LengthValue::Lvb(_)
+            | LengthValue::Lvmin(_)
+            | LengthValue::Lvmax(_)
+            | LengthValue::Dvw(_)
+            | LengthValue::Dvh(_)
+            | LengthValue::Dvi(_)
+            | LengthValue::Dvb(_)
+            | LengthValue::Dvmin(_)
+            | LengthValue::Dvmax(_)
+    )
+}
+
+impl<'i> Visitor<'i> for SafetyCheck {
     type Error = Infallible;
     fn visit_types(&self) -> VisitTypes {
-        visit_types!(URLS | IMAGES)
+        visit_types!(URLS | IMAGES | LENGTHS)
     }
     fn visit_url(&mut self, url: &mut Url<'i>) -> Result<(), Self::Error> {
         match crate::sanitize::map_css_url(&url.url) {
             Some(mapped) => url.url = mapped.into(),
-            None => self.unsafe_url = true,
+            None => self.unsafe_prop = true,
         }
         Ok(())
     }
     fn visit_image(&mut self, image: &mut Image<'i>) -> Result<(), Self::Error> {
         if matches!(image, Image::ImageSet(_)) {
-            self.unsafe_url = true;
+            self.unsafe_prop = true;
             return Ok(());
         }
         image.visit_children(self)
+    }
+    fn visit_length(&mut self, length: &mut LengthValue) -> Result<(), Self::Error> {
+        if is_viewport_length(length) {
+            self.unsafe_prop = true;
+        } else if let Some(cap) = self.max_px
+            && length.to_px().is_some_and(|px| px.abs() > cap)
+        {
+            self.unsafe_prop = true;
+        }
+        Ok(())
+    }
+}
+
+/// True when a `font-size` hides text from the eye while leaving it in selection/clipboard:
+/// absolute lengths under 1 px, or zero/negative values in any relative or percentage unit.
+fn hidden_font_size(fs: &FontSize) -> bool {
+    let FontSize::Length(lp) = fs else {
+        return false;
+    };
+    match lp {
+        DimensionPercentage::Dimension(l) => match l.to_px() {
+            Some(px) => px < 1.0,
+            None => l.to_unit_value().0 <= 0.0,
+        },
+        DimensionPercentage::Percentage(p) => p.0 <= 0.0,
+        DimensionPercentage::Calc(_) => false,
     }
 }
 
@@ -209,33 +278,64 @@ fn risky_tokens(tokens: &TokenList) -> bool {
     })
 }
 
-fn property_allowed(p: &mut Property) -> bool {
+fn unprefixed(name: &str) -> &str {
+    name.strip_prefix("-webkit-")
+        .or_else(|| name.strip_prefix("-moz-"))
+        .or_else(|| name.strip_prefix("-ms-"))
+        .or_else(|| name.strip_prefix("-o-"))
+        .unwrap_or(name)
+}
+
+/// Maximum pixel extent allowed on a link's box-sizing properties (`height`/`min-height` or
+/// `padding*`) so an `<a>` cannot inflate into a viewport-covering click-hijack target.
+fn link_px_cap(name: &str) -> Option<f32> {
+    if name == "height" || name == "min-height" {
+        Some(600.0)
+    } else if name == "padding" || name.starts_with("padding-") {
+        Some(120.0)
+    } else {
+        None
+    }
+}
+
+fn property_allowed_for(p: &mut Property, in_link: bool) -> bool {
     let id = p.property_id();
-    let name = id.name();
+    let name = unprefixed(id.name());
     if DENIED_PROPERTIES.iter().any(|d| name.starts_with(d)) {
         return false;
     }
-    // Custom properties (`--x`) only matter through var(), which is dropped below; dropping both
-    // keeps a value from reaching an image property after the URL check (image-set strings).
+    // ClickFix hiding declarations make text invisible to the eye while keeping it in Blink's
+    // selection/clipboard (unlike `display:none`). Dropping them leaves such text visible.
     match p {
+        Property::Opacity(alpha) if alpha.0 < 0.1 => return false,
+        Property::Color(c) if to_rgb(c).is_some_and(|rgb| rgb.a < 0.1) => return false,
+        Property::FontSize(fs) if hidden_font_size(fs) => return false,
+        Property::Font(f) if hidden_font_size(&f.size) => return false,
         Property::Custom(c) => {
+            // Custom properties (`--x`) only matter through var(), which is dropped below; dropping
+            // both keeps a value from reaching an image property after the URL check.
             if matches!(c.name, CustomPropertyName::Custom(_)) || risky_tokens(&c.value) {
                 return false;
             }
         }
         Property::Unparsed(u) => {
-            if risky_tokens(&u.value) {
+            if matches!(name, "opacity" | "font-size" | "font") || risky_tokens(&u.value) {
                 return false;
             }
         }
         _ => {}
     }
-    let mut check = UrlCheck { unsafe_url: false };
+    let mut check = SafetyCheck {
+        unsafe_prop: false,
+        max_px: if in_link { link_px_cap(name) } else { None },
+    };
     let _ = p.visit(&mut check);
-    !check.unsafe_url
+    !check.unsafe_prop
 }
 
-struct Sanitizer;
+struct Sanitizer {
+    in_link: bool,
+}
 
 impl<'i> Visitor<'i> for Sanitizer {
     type Error = Infallible;
@@ -248,12 +348,27 @@ impl<'i> Visitor<'i> for Sanitizer {
             .retain(|r| matches!(r, CssRule::Style(_) | CssRule::Media(_)));
         rules.visit_children(self)
     }
+    fn visit_rule(&mut self, rule: &mut CssRule<'i>) -> Result<(), Self::Error> {
+        if let CssRule::Style(s) = rule {
+            let prev = self.in_link;
+            self.in_link = prev || styles_links(&s.selectors);
+            let r = s.visit_children(self);
+            self.in_link = prev;
+            return r;
+        }
+        rule.visit_children(self)
+    }
     fn visit_declaration_block(
         &mut self,
         decls: &mut DeclarationBlock<'i>,
     ) -> Result<(), Self::Error> {
-        decls.declarations.retain_mut(property_allowed);
-        decls.important_declarations.retain_mut(property_allowed);
+        let in_link = self.in_link;
+        decls
+            .declarations
+            .retain_mut(|p| property_allowed_for(p, in_link));
+        decls
+            .important_declarations
+            .retain_mut(|p| property_allowed_for(p, in_link));
         Ok(())
     }
 }
@@ -262,7 +377,7 @@ pub fn sanitize_stylesheet(css: &str) -> String {
     let Ok(mut sheet) = StyleSheet::parse(css, parser_options()) else {
         return String::new();
     };
-    let _ = sheet.visit(&mut Sanitizer);
+    let _ = sheet.visit(&mut Sanitizer { in_link: false });
     sheet_html(&sheet)
 }
 
@@ -315,11 +430,19 @@ pub fn without_nested_rule(value: &str) -> &str {
     value
 }
 
-pub fn sanitize_style_attr(value: &str) -> Option<String> {
+fn sanitize_style_attr_for(value: &str, in_link: bool) -> Option<String> {
     let mut attr = StyleAttribute::parse(without_nested_rule(value), parser_options()).ok()?;
-    let _ = Sanitizer.visit_declaration_block(&mut attr.declarations);
+    let _ = Sanitizer { in_link }.visit_declaration_block(&mut attr.declarations);
     let code = attr_html(&attr)?;
     if code.is_empty() { None } else { Some(code) }
+}
+
+pub fn sanitize_style_attr(value: &str) -> Option<String> {
+    sanitize_style_attr_for(value, false)
+}
+
+pub fn sanitize_link_style_attr(value: &str) -> Option<String> {
+    sanitize_style_attr_for(value, true)
 }
 
 // ---------------------------------------------------------------------------
@@ -960,9 +1083,71 @@ mod tests {
         ] {
             assert_eq!(without_nested_rule(value), value);
         }
-        let s = sanitize_style_attr("background:url(https://e.test/a?b=1;&c=2); opacity:0")
+        let s = sanitize_style_attr("background:url(https://e.test/a?b=1;&c=2); opacity:0.5")
             .expect("kept");
-        assert!(s.contains("opacity:0"), "{s}");
+        assert!(s.contains("opacity:.5"), "{s}");
+    }
+
+    #[test]
+    fn clickfix_hiding_and_viewport_link_css_are_dropped() {
+        // ClickFix hiding declarations are dropped so hidden clipboard text cannot stay invisible.
+        for hidden in [
+            "opacity:0",
+            "opacity:0.05",
+            "color:transparent",
+            "color:rgba(0,0,0,0)",
+            "color:#00000000",
+            "font-size:0",
+            "font-size:0px",
+            "font-size:0.5px",
+            "font-size:0em",
+            "font-size:0%",
+            "transform:scale(0)",
+            "-webkit-transform:scale(0)",
+            "scale:0",
+            "clip:rect(0,0,0,0)",
+            "clip-path:inset(100%)",
+            "user-select:all",
+            "-webkit-user-select:all",
+            "pointer-events:none",
+            "width:100vw",
+            "height:100vh",
+            "min-height:100dvh",
+            "padding:50vh 50vw",
+        ] {
+            assert_eq!(sanitize_style_attr(hidden), None, "{hidden}");
+        }
+        // Legitimate styling survives.
+        for ok in [
+            "opacity:0.95",
+            "color:#333",
+            "background-color:transparent",
+            "font-size:14px",
+            "display:none",
+        ] {
+            assert!(sanitize_style_attr(ok).is_some(), "{ok}");
+        }
+        // Oversized click-hijack link dimensions are dropped on <a> and link stylesheet rules,
+        // while normal CTA button padding and dimensions stay.
+        assert_eq!(
+            sanitize_link_style_attr(
+                "display:block;width:100vw;height:100vh;padding:500px;height:5000px"
+            ),
+            Some("display:block".into())
+        );
+        let btn = sanitize_link_style_attr("display:inline-block;padding:12px 24px;height:44px")
+            .expect("kept");
+        assert!(
+            btn.contains("padding:12px 24px") && btn.contains("height:44px"),
+            "{btn}"
+        );
+        let sheet =
+            sanitize_stylesheet("a{height:5000px;padding:300px;color:#0033aa} p{height:900px}");
+        assert!(
+            !sheet.contains("5000px") && !sheet.contains("300px"),
+            "{sheet}"
+        );
+        assert!(sheet.contains("#03a") && sheet.contains("900px"), "{sheet}");
     }
 
     /// With its braces intact a nested rule gives the element none of its declarations
