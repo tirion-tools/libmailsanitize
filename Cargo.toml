@@ -8,13 +8,13 @@ license = "MIT"
 publish = false
 
 [dependencies]
-ammonia = "=4.2.5"
+ammonia = "=4.2.6"
 html5ever = "=0.40.1"
-lol_html = "2"
+lol_html = "3"
 lightningcss = { version = "1.0.0-alpha.68", default-features = false, features = ["visitor"] }
 palette = { version = "0.7", default-features = false, features = ["std"] }
-png = "0.17"
-base64 = "0.22"
+png = "0.18"
+base64 = "0.23"
 url = "2"
 
 [lints.rust]
