@@ -18,7 +18,9 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use lol_html::{RewriteStrSettings, element, rewrite_str, text};
+use lol_html::{
+    AsciiCompatibleEncoding, HtmlRewriter, RewriteStrSettings, Settings, element, rewrite_str, text,
+};
 
 use crate::color::parse_attr_color;
 use crate::css::{sanitize_link_style_attr, sanitize_style_attr, sanitize_stylesheet};
@@ -31,6 +33,11 @@ struct Prescan {
     body_text: Option<String>,
     body_link: Option<String>,
     body_style: Option<String>,
+}
+
+fn starts_with_ci(s: &str, prefix_lower: &str) -> bool {
+    s.len() >= prefix_lower.len()
+        && s.as_bytes()[..prefix_lower.len()].eq_ignore_ascii_case(prefix_lower.as_bytes())
 }
 
 fn builder() -> ammonia::Builder<'static> {
@@ -109,10 +116,9 @@ fn builder() -> ammonia::Builder<'static> {
         // Schemes are read as the browser reads them (`"\x01data:…"` is a `data:` URL).
         ("img", "src") => {
             let url = url_as_parsed(value);
-            let v = url.to_ascii_lowercase();
-            if v.starts_with("data:") {
+            if starts_with_ci(&url, "data:") {
                 map_inline(&url).map(Cow::Owned)
-            } else if v.starts_with("cid:") {
+            } else if starts_with_ci(&url, "cid:") {
                 map_cid(&url).map(Cow::Owned)
             } else {
                 map_remote(value).map(Cow::Owned)
@@ -231,10 +237,9 @@ fn off_reference() -> Option<String> {
 fn inline_payload(value: &str) -> Option<Vec<u8>> {
     use base64::Engine;
     let v = value.trim();
-    let head = v.get(..23)?.to_ascii_lowercase();
-    let rest = if head.starts_with("data:image/png;base64,") {
+    let rest = if starts_with_ci(v, "data:image/png;base64,") {
         &v[22..]
-    } else if head.starts_with("data:image/jpeg;base64,") {
+    } else if starts_with_ci(v, "data:image/jpeg;base64,") {
         &v[23..]
     } else {
         return None;
@@ -277,7 +282,7 @@ pub fn map_css_url(url: &str) -> Option<String> {
     if RESOURCES.with(|r| r.borrow().images_off) {
         return None;
     }
-    if url.trim_start().to_ascii_lowercase().starts_with("data:") {
+    if starts_with_ci(url.trim_start(), "data:") {
         return map_inline(url);
     }
     RESOURCES.with(|r| {
@@ -356,17 +361,17 @@ fn map_remote(value: &str) -> Option<String> {
 /// is over [`crate::MAX_URL`] bytes, or a new distinct link beyond [`crate::MAX_LINKS`], is
 /// dropped instead of staying clickable but unlisted.
 fn map_href(value: &str) -> Option<String> {
-    let lower = url_as_parsed(value).to_ascii_lowercase();
-    if lower.starts_with("data:") || lower.starts_with("cid:") {
+    let parsed = url_as_parsed(value);
+    if starts_with_ci(&parsed, "data:") || starts_with_ci(&parsed, "cid:") {
         return None;
     }
-    let href = if lower.starts_with("http:") || lower.starts_with("https:") {
+    let href = if starts_with_ci(&parsed, "http:") || starts_with_ci(&parsed, "https:") {
         let u = url::Url::parse(value).ok()?;
         if !matches!(u.scheme(), "http" | "https") {
             return None;
         }
         String::from(u)
-    } else if lower.starts_with("mailto:") {
+    } else if starts_with_ci(&parsed, "mailto:") {
         value.to_string()
     } else {
         return Some(value.to_string());
@@ -414,37 +419,69 @@ thread_local! {
     static BUILDER: ammonia::Builder<'static> = builder();
 }
 
+/// Fast ASCII case-insensitive scan for `<tag` in `html`. May return false positives (e.g. inside
+/// text or a comment, or a longer tag name prefix), never false negatives for a real HTML start tag.
+pub(crate) fn has_tag_ci(html: &str, tag_lower: &[u8]) -> bool {
+    let bytes = html.as_bytes();
+    let len = tag_lower.len();
+    let mut i = 0;
+    while let Some(rel) = html[i..].find('<') {
+        let pos = i + rel + 1;
+        if pos + len > bytes.len() {
+            return false;
+        }
+        if bytes[pos..pos + len].eq_ignore_ascii_case(tag_lower) {
+            return true;
+        }
+        i = pos;
+    }
+    false
+}
+
+/// Runs `lol_html` handlers over a UTF-8 `&str` without allocating or copying output bytes.
+/// Matches `lol_html::rewrite_str`'s encoding settings (`utf-8`, `adjust_charset_on_meta_tag = false`).
+pub(crate) fn scan_html(html: &str, settings: RewriteStrSettings<'_, '_>) {
+    let mut settings: Settings<'_, '_> = settings.into();
+    settings.adjust_charset_on_meta_tag = false;
+    settings.encoding = AsciiCompatibleEncoding::utf_8();
+    let mut rewriter = HtmlRewriter::new(settings, |_: &[u8]| {});
+    if rewriter.write(html.as_bytes()).is_ok() {
+        let _ = rewriter.end();
+    }
+}
+
 /// The sanitized document and ammonia's elements (for the output check).
 pub fn sanitize(input: &str) -> (String, crate::roundtrip::Elements) {
     // 1. Pre-scan for document-level presentation that fragment sanitizing would drop.
     let pre = Rc::new(RefCell::new(Prescan::default()));
-    let (p1, p2) = (pre.clone(), pre.clone());
-    let _ = rewrite_str(
-        input,
-        RewriteStrSettings {
-            element_content_handlers: vec![
-                element!("meta[name]", move |el| {
-                    let name = el
-                        .get_attribute("name")
-                        .unwrap_or_default()
-                        .to_ascii_lowercase();
-                    if name == "color-scheme" || name == "supported-color-schemes" {
-                        p1.borrow_mut().color_scheme = el.get_attribute("content");
-                    }
-                    Ok(())
-                }),
-                element!("body", move |el| {
-                    let mut p = p2.borrow_mut();
-                    p.body_bg = el.get_attribute("bgcolor");
-                    p.body_text = el.get_attribute("text");
-                    p.body_link = el.get_attribute("link");
-                    p.body_style = el.get_attribute("style");
-                    Ok(())
-                }),
-            ],
-            ..RewriteStrSettings::new()
-        },
-    );
+    if has_tag_ci(input, b"meta") || has_tag_ci(input, b"body") {
+        let (p1, p2) = (pre.clone(), pre.clone());
+        scan_html(
+            input,
+            RewriteStrSettings {
+                element_content_handlers: vec![
+                    element!("meta[name]", move |el| {
+                        if let Some(name) = el.get_attribute("name")
+                            && (name.eq_ignore_ascii_case("color-scheme")
+                                || name.eq_ignore_ascii_case("supported-color-schemes"))
+                        {
+                            p1.borrow_mut().color_scheme = el.get_attribute("content");
+                        }
+                        Ok(())
+                    }),
+                    element!("body", move |el| {
+                        let mut p = p2.borrow_mut();
+                        p.body_bg = el.get_attribute("bgcolor");
+                        p.body_text = el.get_attribute("text");
+                        p.body_link = el.get_attribute("link");
+                        p.body_style = el.get_attribute("style");
+                        Ok(())
+                    }),
+                ],
+                ..RewriteStrSettings::new()
+            },
+        );
+    }
     let pre = pre.borrow();
 
     // 2. Allowlist sanitize (style attributes are re-serialised through lightningcss). The output
@@ -452,35 +489,57 @@ pub fn sanitize(input: &str) -> (String, crate::roundtrip::Elements) {
     let cleaned = BUILDER.with(|b| b.clean(input).to_string());
     let elements = crate::roundtrip::expected(&cleaned);
 
-    // 3. Re-serialise <style> sheets through the CSS sanitizer.
-    let buffer = Rc::new(RefCell::new(String::new()));
-    let buf = buffer.clone();
-    let cleaned = rewrite_str(
-        &cleaned,
-        RewriteStrSettings {
-            element_content_handlers: vec![
-                text!("style", move |t| {
-                    buf.borrow_mut().push_str(t.as_str());
-                    if t.last_in_text_node() {
-                        let css = sanitize_stylesheet(&buf.borrow());
-                        buf.borrow_mut().clear();
-                        t.replace(&css, lol_html::html_content::ContentType::Html);
-                    } else {
-                        t.remove();
-                    }
-                    Ok(())
-                }),
-                element!("img[src]", |el| {
-                    if let Some(src) = el.get_attribute("src") {
-                        note_size(&src, el.get_attribute("width"), el.get_attribute("height"));
-                    }
-                    Ok(())
-                }),
-            ],
-            ..RewriteStrSettings::new()
-        },
-    )
-    .unwrap_or_default();
+    // 3. Re-serialise <style> sheets through the CSS sanitizer and record remote <img> size hints.
+    let has_style = has_tag_ci(&cleaned, b"style");
+    let has_remote_img =
+        has_tag_ci(&cleaned, b"img") && RESOURCES.with(|r| !r.borrow().remote.is_empty());
+    let cleaned = if has_style {
+        let buffer = Rc::new(RefCell::new(String::new()));
+        let buf = buffer.clone();
+        let mut handlers = vec![text!("style", move |t| {
+            buf.borrow_mut().push_str(t.as_str());
+            if t.last_in_text_node() {
+                let css = sanitize_stylesheet(&buf.borrow());
+                buf.borrow_mut().clear();
+                t.replace(&css, lol_html::html_content::ContentType::Html);
+            } else {
+                t.remove();
+            }
+            Ok(())
+        })];
+        if has_remote_img {
+            handlers.push(element!("img[src]", |el| {
+                if let Some(src) = el.get_attribute("src") {
+                    note_size(&src, el.get_attribute("width"), el.get_attribute("height"));
+                }
+                Ok(())
+            }));
+        }
+        rewrite_str(
+            &cleaned,
+            RewriteStrSettings {
+                element_content_handlers: handlers,
+                ..RewriteStrSettings::new()
+            },
+        )
+        .unwrap_or_default()
+    } else {
+        if has_remote_img {
+            scan_html(
+                &cleaned,
+                RewriteStrSettings {
+                    element_content_handlers: vec![element!("img[src]", |el| {
+                        if let Some(src) = el.get_attribute("src") {
+                            note_size(&src, el.get_attribute("width"), el.get_attribute("height"));
+                        }
+                        Ok(())
+                    })],
+                    ..RewriteStrSettings::new()
+                },
+            );
+        }
+        cleaned
+    };
 
     // 4. Rebuild a document; body presentation is re-applied to the new <body> so sender
     //    `body { … }` rules (e.g. in their dark media query) still target the same element.
@@ -521,9 +580,20 @@ const BODY_CLASS: &str = " class=\"gx-body\"";
 
 /// The document around a body: `head` after the charset, `body_attrs` after `<body`.
 fn frame(head: &str, body_attrs: &str, body: &str) -> String {
-    format!(
-        "<!DOCTYPE html><html><head><meta charset=\"utf-8\">{head}</head><body{body_attrs}>{body}</body></html>"
-    )
+    const PREFIX: &str = "<!DOCTYPE html><html><head><meta charset=\"utf-8\">";
+    const MID: &str = "</head><body";
+    const SUFFIX: &str = "</body></html>";
+    let mut out = String::with_capacity(
+        PREFIX.len() + head.len() + MID.len() + body_attrs.len() + 1 + body.len() + SUFFIX.len(),
+    );
+    out.push_str(PREFIX);
+    out.push_str(head);
+    out.push_str(MID);
+    out.push_str(body_attrs);
+    out.push('>');
+    out.push_str(body);
+    out.push_str(SUFFIX);
+    out
 }
 
 /// The plain-text fallback as a document in the same frame, its body marked
@@ -545,4 +615,85 @@ pub fn text_document(text: &str) -> String {
         &format!("{BODY_CLASS} data-gx-fallback=\"text\""),
         &body,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn has_tag_ci_matches_case_insensitively_without_false_negatives() {
+        assert!(has_tag_ci("<meta name=color-scheme>", b"meta"));
+        assert!(has_tag_ci("x<META NAME=x>", b"meta"));
+        assert!(has_tag_ci("<<BoDy bgcolor=red>", b"body"));
+        assert!(has_tag_ci("<STYLE>p{}</STYLE>", b"style"));
+        assert!(has_tag_ci("<ImG src=x>", b"img"));
+        assert!(!has_tag_ci("<p>hello meta body style img</p>", b"meta"));
+        assert!(!has_tag_ci("<p>hello meta body style img</p>", b"body"));
+        assert!(!has_tag_ci("<p>hello meta body style img</p>", b"style"));
+        assert!(!has_tag_ci("<p>hello meta body style img</p>", b"img"));
+        assert!(!has_tag_ci("<met", b"meta"));
+        assert!(!has_tag_ci("", b"meta"));
+    }
+
+    #[test]
+    fn prescan_and_pass3_fast_paths_preserve_exact_output() {
+        let cfg = crate::Config::default();
+        // 1. No <meta>, no <body>, no <style>, no <img> -> skips both prescan and pass 3.
+        let plain = "<p>Hello &amp; <b>world</b></p>";
+        let s1 = crate::sanitize(plain, crate::Theme::Light, vec![], &cfg);
+        assert_eq!(
+            s1.document,
+            "<!DOCTYPE html><html><head><meta charset=\"utf-8\"></head><body class=\"gx-body\"><p>Hello &amp; <b>world</b></p></body></html>"
+        );
+
+        // 2. Uppercase <META> and <BODY> with charset meta tag (must not switch encoding) + remote <img> without <style>.
+        let with_meta_img = "<HEAD><META CHARSET=\"iso-8859-1\"><META NAME=\"Color-Scheme\" CONTENT=\"light dark\"></HEAD>\
+            <BODY BGCOLOR=\"#112233\" TEXT=\"#eeeeee\" LINK=\"#336699\" STYLE=\"margin:0\">\
+            <p>café</p><img src=\"https://img.example/a.png\" width=\"120px\" height=\"80\"></BODY>";
+        let s2 = crate::sanitize(with_meta_img, crate::Theme::Light, vec![], &cfg);
+        assert!(
+            s2.document
+                .contains("<style>:root{color-scheme:light dark}</style>"),
+            "{}",
+            s2.document
+        );
+        assert!(
+            s2.document.contains("data-gx-link=\"#336699\""),
+            "{}",
+            s2.document
+        );
+        assert!(
+            s2.document
+                .contains("background-color:#112233;color:#eeeeee;margin:0"),
+            "{}",
+            s2.document
+        );
+        assert!(s2.document.contains("café"), "{}", s2.document);
+        assert_eq!(s2.manifest.remote_images.len(), 1);
+        assert_eq!(
+            (
+                s2.manifest.remote_images[0].width,
+                s2.manifest.remote_images[0].height
+            ),
+            (120, 80)
+        );
+
+        // 3. Both <style> and remote <img> -> full rewrite_str pass 3.
+        let with_both = "<style>p{color:red;position:fixed}</style><p>hi</p><img src=\"https://img.example/b.png\" width=\"50\" height=\"60\">";
+        let s3 = crate::sanitize(with_both, crate::Theme::Light, vec![], &cfg);
+        assert!(
+            s3.document.contains("<style>p{color:red}</style>"),
+            "{}",
+            s3.document
+        );
+        assert!(!s3.document.contains("position"), "{}", s3.document);
+        assert_eq!(
+            (
+                s3.manifest.remote_images[0].width,
+                s3.manifest.remote_images[0].height
+            ),
+            (50, 60)
+        );
+    }
 }

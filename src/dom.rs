@@ -13,9 +13,11 @@ use crate::color::{
     parse_attr_color, required_contrast,
 };
 use crate::css::{
-    BlockColors, Mode, SimpleRule, Stats, process_stylesheet, recolor_style_attr, scan_style_attr,
+    BlockColors, Mode, SimpleRule, Stats, parse_style_attr, process_stylesheet,
+    recolor_parsed_style_attr, scan_block,
 };
 use crate::image::{low_contrast_fraction, visible_pixels};
+use crate::sanitize::{has_tag_ci, scan_html};
 
 const BLACK: Rgb = Rgb::hex(0x000000);
 const WHITE: Rgb = Rgb::hex(0xffffff);
@@ -33,7 +35,7 @@ fn link_color(strict: bool) -> Rgb {
     map_fg(UA_LINK, CANVAS, WHITE, strict)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct Frame {
     orig_fg: Rgb,
     mapped_fg: Rgb,
@@ -48,6 +50,8 @@ struct Walker {
     mode: Mode,
     stack: Vec<Frame>,
     simple: Vec<SimpleRule>,
+    simple_has_class: bool,
+    simple_has_id: bool,
     link_orig: Rgb,
     link_mapped: Rgb,
     stats: Stats,
@@ -103,27 +107,17 @@ fn append_style(existing: Option<String>, decl: &str) -> String {
 /// gets the link colour as an `!important` inline declaration, which no sender rule outranks, and
 /// the link itself an underline, since the palette's link and text colours differ by hue more
 /// than by contrast; an anchor that is no link gets the text colour the same way.
+#[allow(clippy::too_many_arguments)]
 fn fixed_colors(
     w: &mut Walker,
     el: &mut lol_html::html_content::Element,
+    tag: &str,
     palette: Palette,
     link: bool,
     attr_bg: Option<Rgb>,
     font_fg: Option<Rgb>,
+    mut new_style: Option<String>,
 ) {
-    let style = el.get_attribute("style");
-    let mut new_style = style.as_deref().and_then(|s| {
-        recolor_style_attr(
-            s,
-            Policy::Fixed(palette),
-            palette.bg,
-            palette.bg,
-            false,
-            link,
-            &mut w.stats,
-        )
-    });
-    new_style = new_style.or(style);
     let mut set = |el: &mut lol_html::html_content::Element, name: &str, from: Rgb, to: Rgb| {
         w.stats.colors_seen += 1;
         // Fully transparent paints nothing and stays, as in stylesheets.
@@ -135,10 +129,11 @@ fn fixed_colors(
     if let Some(b) = attr_bg {
         set(el, "bgcolor", b, palette.bg);
     }
-    if let Some(c) = el
-        .get_attribute("bordercolor")
-        .as_deref()
-        .and_then(parse_attr_color)
+    if matches!(tag, "table" | "td" | "th")
+        && let Some(c) = el
+            .get_attribute("bordercolor")
+            .as_deref()
+            .and_then(parse_attr_color)
     {
         set(el, "bordercolor", c, palette.text);
     }
@@ -150,7 +145,7 @@ fn fixed_colors(
             if link { palette.link } else { palette.text },
         );
     }
-    let anchor = el.tag_name().eq_ignore_ascii_case("a");
+    let anchor = tag == "a";
     if link {
         let mut decl = format!("color:{}!important", palette.link.css());
         if anchor {
@@ -168,15 +163,34 @@ fn fixed_colors(
     }
 }
 
-fn on_element(w: &mut Walker, el: &mut lol_html::html_content::Element) {
-    let tag = el.tag_name().to_ascii_lowercase();
+fn on_element(w: &mut Walker, el: &mut lol_html::html_content::Element) -> bool {
+    let tag = el.tag_name();
     let parent = *w.stack.last().expect("root frame");
-    let class_attr = el.get_attribute("class").unwrap_or_default();
-    let classes: Vec<&str> = class_attr.split_whitespace().collect();
-    let id = el.get_attribute("id");
-    let (cls, cls_rule_bg) = class_colors(&w.simple, &tag, &classes, id.as_deref());
+    let (cls, cls_rule_bg) = if w.simple.is_empty() {
+        (BlockColors::default(), None)
+    } else {
+        let class_attr = if w.simple_has_class {
+            el.get_attribute("class")
+        } else {
+            None
+        };
+        let classes: Vec<&str> = match class_attr.as_deref() {
+            Some(c) if !c.is_empty() => c.split_whitespace().collect(),
+            _ => Vec::new(),
+        };
+        let id = if w.simple_has_id {
+            el.get_attribute("id")
+        } else {
+            None
+        };
+        class_colors(&w.simple, &tag, &classes, id.as_deref())
+    };
     let style = el.get_attribute("style");
-    let inline = style.as_deref().map(scan_style_attr).unwrap_or_default();
+    let mut parsed_style = style.as_deref().and_then(parse_style_attr);
+    let inline = parsed_style
+        .as_mut()
+        .map(|a| scan_block(&mut a.declarations))
+        .unwrap_or_default();
     let attr_bg = el
         .get_attribute("bgcolor")
         .as_deref()
@@ -191,10 +205,11 @@ fn on_element(w: &mut Walker, el: &mut lol_html::html_content::Element) {
     let strict = matches!(w.mode, Mode::Transform(Policy::Dark { strict: true }));
     let in_link = parent.link || (tag == "a" && el.has_attribute("href"));
 
-    if let Some(link) = el
-        .get_attribute("data-gx-link")
-        .as_deref()
-        .and_then(parse_attr_color)
+    if tag == "body"
+        && let Some(link) = el
+            .get_attribute("data-gx-link")
+            .as_deref()
+            .and_then(parse_attr_color)
     {
         w.link_orig = link;
         w.link_mapped = map_fg(link, CANVAS, WHITE, strict);
@@ -222,94 +237,126 @@ fn on_element(w: &mut Walker, el: &mut lol_html::html_content::Element) {
         mapped_fg = w.link_mapped;
     }
 
-    if let Mode::Transform(policy @ Policy::Dark { .. }) = w.mode {
-        let mut new_style = style.clone();
-        if let Some(s) = style.as_deref() {
-            new_style =
-                recolor_style_attr(s, policy, mapped_bg, orig_bg, image, false, &mut w.stats)
-                    .or(new_style);
-        }
-        if let Some(b) = attr_bg {
-            w.stats.colors_seen += 1;
-            let m = map_bg(b);
-            if m != b {
-                w.stats.colors_rewritten += 1;
+    match w.mode {
+        Mode::Transform(policy @ Policy::Dark { .. }) => {
+            let recolored = parsed_style.as_mut().and_then(|attr| {
+                recolor_parsed_style_attr(
+                    attr,
+                    policy,
+                    mapped_bg,
+                    orig_bg,
+                    image,
+                    false,
+                    &mut w.stats,
+                )
+            });
+            drop(parsed_style);
+            let mut new_style = recolored.or(style);
+            if let Some(b) = attr_bg {
+                w.stats.colors_seen += 1;
+                let m = map_bg(b);
+                if m != b {
+                    w.stats.colors_rewritten += 1;
+                }
+                let _ = el.set_attribute("bgcolor", &m.css());
             }
-            let _ = el.set_attribute("bgcolor", &m.css());
+            if matches!(tag.as_str(), "table" | "td" | "th")
+                && let Some(c) = el
+                    .get_attribute("bordercolor")
+                    .as_deref()
+                    .and_then(parse_attr_color)
+            {
+                w.stats.colors_seen += 1;
+                let _ = el.set_attribute(
+                    "bordercolor",
+                    &map_border(c, parent.mapped_bg, parent.orig_bg).css(),
+                );
+            }
+            if let Some(c) = font_fg {
+                w.stats.colors_seen += 1;
+                let m = if image {
+                    c
+                } else {
+                    map_fg(c, mapped_bg, orig_bg, strict)
+                };
+                if m != c {
+                    w.stats.colors_rewritten += 1;
+                    w.stats.fg_contrast_fixes += 1;
+                }
+                let _ = el.set_attribute("color", &m.css());
+            }
+
+            // Effective text colour of this element after the stylesheet/inline rewrite.
+            // Precedence: inline > class rule > <font color>; otherwise inherited (or link colour).
+            let explicit = inline.fg.is_some() || (font_fg.is_some() && cls.fg.is_none());
+            if let Some(fg) = inline.fg {
+                orig_fg = fg;
+                mapped_fg = if image {
+                    fg
+                } else {
+                    map_fg(fg, mapped_bg, orig_bg, strict)
+                };
+            } else if let Some(fg) = cls.fg {
+                orig_fg = fg;
+                let rule_ctx = cls_rule_bg
+                    .map(|b| map_bg(b).over(CANVAS))
+                    .unwrap_or(CANVAS);
+                let rule_orig = cls_rule_bg.map(|b| b.over(WHITE)).unwrap_or(WHITE);
+                mapped_fg = map_fg(fg, rule_ctx, rule_orig, strict);
+            } else if let Some(fg) = font_fg {
+                orig_fg = fg;
+                mapped_fg = if image {
+                    fg
+                } else {
+                    map_fg(fg, mapped_bg, orig_bg, strict)
+                };
+            }
+            // A class/inherited/link colour was chosen for another background than the one this
+            // element paints on: inject an explicit colour picked against the real context.
+            let context_changed = own_bg.is_some() || tag == "a" || cls.fg.is_some();
+            let needed = required_contrast(orig_fg, mapped_bg, orig_bg, strict);
+            if context_changed
+                && !explicit
+                && !image
+                && contrast(mapped_fg.over(mapped_bg), mapped_bg) < needed
+            {
+                let desired = map_fg(orig_fg, mapped_bg, orig_bg, strict);
+                new_style = Some(prepend_style(
+                    new_style,
+                    &format!("color:{}", desired.css()),
+                ));
+                mapped_fg = desired;
+                w.stats.injected_text_colors += 1;
+            }
+            if let Some(s) = new_style {
+                let _ = el.set_attribute("style", &s);
+            }
         }
-        if let Some(c) = el
-            .get_attribute("bordercolor")
-            .as_deref()
-            .and_then(parse_attr_color)
-        {
-            w.stats.colors_seen += 1;
-            let _ = el.set_attribute(
-                "bordercolor",
-                &map_border(c, parent.mapped_bg, parent.orig_bg).css(),
+        Mode::Transform(Policy::Fixed(palette)) => {
+            let recolored = parsed_style.as_mut().and_then(|attr| {
+                recolor_parsed_style_attr(
+                    attr,
+                    Policy::Fixed(palette),
+                    palette.bg,
+                    palette.bg,
+                    false,
+                    in_link,
+                    &mut w.stats,
+                )
+            });
+            drop(parsed_style);
+            fixed_colors(
+                w,
+                el,
+                &tag,
+                palette,
+                in_link,
+                attr_bg,
+                font_fg,
+                recolored.or(style),
             );
         }
-        if let Some(c) = font_fg {
-            w.stats.colors_seen += 1;
-            let m = if image {
-                c
-            } else {
-                map_fg(c, mapped_bg, orig_bg, strict)
-            };
-            if m != c {
-                w.stats.colors_rewritten += 1;
-                w.stats.fg_contrast_fixes += 1;
-            }
-            let _ = el.set_attribute("color", &m.css());
-        }
-
-        // Effective text colour of this element after the stylesheet/inline rewrite.
-        // Precedence: inline > class rule > <font color>; otherwise inherited (or link colour).
-        let explicit = inline.fg.is_some() || (font_fg.is_some() && cls.fg.is_none());
-        if let Some(fg) = inline.fg {
-            orig_fg = fg;
-            mapped_fg = if image {
-                fg
-            } else {
-                map_fg(fg, mapped_bg, orig_bg, strict)
-            };
-        } else if let Some(fg) = cls.fg {
-            orig_fg = fg;
-            let rule_ctx = cls_rule_bg
-                .map(|b| map_bg(b).over(CANVAS))
-                .unwrap_or(CANVAS);
-            let rule_orig = cls_rule_bg.map(|b| b.over(WHITE)).unwrap_or(WHITE);
-            mapped_fg = map_fg(fg, rule_ctx, rule_orig, strict);
-        } else if let Some(fg) = font_fg {
-            orig_fg = fg;
-            mapped_fg = if image {
-                fg
-            } else {
-                map_fg(fg, mapped_bg, orig_bg, strict)
-            };
-        }
-        // A class/inherited/link colour was chosen for another background than the one this
-        // element paints on: inject an explicit colour picked against the real context.
-        let context_changed = own_bg.is_some() || tag == "a" || cls.fg.is_some();
-        let needed = required_contrast(orig_fg, mapped_bg, orig_bg, strict);
-        if context_changed
-            && !explicit
-            && !image
-            && contrast(mapped_fg.over(mapped_bg), mapped_bg) < needed
-        {
-            let desired = map_fg(orig_fg, mapped_bg, orig_bg, strict);
-            new_style = Some(prepend_style(
-                new_style,
-                &format!("color:{}", desired.css()),
-            ));
-            mapped_fg = desired;
-            w.stats.injected_text_colors += 1;
-        }
-        if let Some(s) = new_style {
-            let _ = el.set_attribute("style", &s);
-        }
-    }
-    if let Mode::Transform(Policy::Fixed(palette)) = w.mode {
-        fixed_colors(w, el, palette, in_link, attr_bg, font_fg);
+        Mode::Scan => {}
     }
 
     if tag == "img"
@@ -342,19 +389,22 @@ fn on_element(w: &mut Walker, el: &mut lol_html::html_content::Element) {
         image,
         link: in_link,
     };
-    if let Some(handlers) = el.end_tag_handlers() {
+    if frame != parent && el.can_have_content() {
         w.stack.push(frame);
-        let _ = handlers; // pop is registered by the caller (needs the Rc)
+        true
+    } else {
+        false
     }
 }
 
 pub fn process(sanitized: &str, mode: Mode) -> DomResult {
     // Pass 1: stylesheets (detect sender dark CSS, collect simple-selector colours, recolour).
+    let has_style = has_tag_ci(sanitized, b"style");
     let sheets: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
-    let buffer = Rc::new(RefCell::new(String::new()));
-    {
+    if has_style {
+        let buffer = Rc::new(RefCell::new(String::new()));
         let (sheets, buffer) = (sheets.clone(), buffer.clone());
-        let _ = rewrite_str(
+        scan_html(
             sanitized,
             RewriteStrSettings {
                 element_content_handlers: vec![text!("style", move |t| {
@@ -420,10 +470,18 @@ pub fn process(sanitized: &str, mode: Mode) -> DomResult {
             link: false,
         },
     };
+    let simple_has_class = simple
+        .iter()
+        .any(|r| r.selectors.iter().any(|c| !c.classes.is_empty()));
+    let simple_has_id = simple
+        .iter()
+        .any(|r| r.selectors.iter().any(|c| c.id.is_some()));
     let walker = Rc::new(RefCell::new(Walker {
         mode,
         stack: vec![root],
         simple,
+        simple_has_class,
+        simple_has_id,
         link_orig,
         link_mapped: match mode {
             Mode::Transform(Policy::Dark { strict }) => map_fg(link_orig, CANVAS, WHITE, strict),
@@ -454,47 +512,48 @@ pub fn process(sanitized: &str, mode: Mode) -> DomResult {
         Mode::Scan if sender_dark => "<style>:root{color-scheme:light dark}</style>".to_string(),
         Mode::Scan => "<style>:root{color-scheme:normal!important}</style>".to_string(),
     };
-    let sheet_index = Rc::new(RefCell::new(0usize));
-    let rewritten = Rc::new(rewritten);
     let (w1, w2) = (walker.clone(), walker.clone());
+    let mut handlers = vec![
+        element!("head", move |el| {
+            el.append(&head_css, ContentType::Html);
+            Ok(())
+        }),
+        element!("*", move |el| {
+            if on_element(&mut w1.borrow_mut(), el)
+                && let Some(handlers) = el.end_tag_handlers()
+            {
+                let w = w2.clone();
+                handlers.push(Box::new(move |_end| {
+                    w.borrow_mut().stack.pop();
+                    Ok(())
+                }));
+            }
+            Ok(())
+        }),
+    ];
+    if has_style {
+        let sheet_index = Rc::new(RefCell::new(0usize));
+        let rewritten = Rc::new(rewritten);
+        handlers.push(text!("style", move |t| {
+            if t.last_in_text_node() {
+                let mut i = sheet_index.borrow_mut();
+                if mode != Mode::Scan {
+                    t.replace(
+                        rewritten.get(*i).map(String::as_str).unwrap_or(""),
+                        ContentType::Html,
+                    );
+                }
+                *i += 1;
+            } else if mode != Mode::Scan {
+                t.remove();
+            }
+            Ok(())
+        }));
+    }
     let html = rewrite_str(
         sanitized,
         RewriteStrSettings {
-            element_content_handlers: vec![
-                element!("head", move |el| {
-                    el.append(&head_css, ContentType::Html);
-                    Ok(())
-                }),
-                text!("style", {
-                    let (idx, sheets) = (sheet_index.clone(), rewritten.clone());
-                    move |t| {
-                        if t.last_in_text_node() {
-                            let mut i = idx.borrow_mut();
-                            if mode != Mode::Scan {
-                                t.replace(
-                                    sheets.get(*i).map(String::as_str).unwrap_or(""),
-                                    ContentType::Html,
-                                );
-                            }
-                            *i += 1;
-                        } else if mode != Mode::Scan {
-                            t.remove();
-                        }
-                        Ok(())
-                    }
-                }),
-                element!("*", move |el| {
-                    on_element(&mut w1.borrow_mut(), el);
-                    if let Some(handlers) = el.end_tag_handlers() {
-                        let w = w2.clone();
-                        handlers.push(Box::new(move |_end| {
-                            w.borrow_mut().stack.pop();
-                            Ok(())
-                        }));
-                    }
-                    Ok(())
-                }),
-            ],
+            element_content_handlers: handlers,
             ..RewriteStrSettings::new()
         },
     )

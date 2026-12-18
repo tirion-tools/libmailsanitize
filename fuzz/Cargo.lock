@@ -609,7 +609,7 @@ dependencies = [
 
 [[package]]
 name = "mailsanitize"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "ammonia",
  "base64",

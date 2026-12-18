@@ -59,14 +59,14 @@ fn printer() -> PrinterOptions<'static> {
 fn sheet_html(sheet: &StyleSheet) -> String {
     sheet
         .to_css(printer())
-        .map(|r| html_inert(&r.code))
+        .map(|r| html_inert(r.code))
         .unwrap_or_default()
 }
 
 /// A declaration block printed for a `style` attribute. Every block that reaches the document is
 /// printed here.
 fn attr_html(attr: &StyleAttribute) -> Option<String> {
-    attr.to_css(printer()).ok().map(|r| html_inert(&r.code))
+    attr.to_css(printer()).ok().map(|r| html_inert(r.code))
 }
 
 /// Printed CSS made inert as HTML. lightningcss decodes escapes and prints what they stand for
@@ -75,8 +75,11 @@ fn attr_html(attr: &StyleAttribute) -> Option<String> {
 /// letter, `/`, `!` or `?` follows it, so none does here: in a string and after a backslash the
 /// `<` becomes the escape `\3c `, and a bare `<` (a delim, as in `@media (400px<width)`) gets a
 /// space after it. The CSS means the same.
-fn html_inert(css: &str) -> String {
-    let mut out = String::with_capacity(css.len());
+fn html_inert(css: String) -> String {
+    if !css.contains('<') {
+        return css;
+    }
+    let mut out = String::with_capacity(css.len() + 8);
     let mut quote = None;
     let mut chars = css.chars().peekable();
     while let Some(c) = chars.next() {
@@ -391,6 +394,9 @@ pub fn sanitize_stylesheet(css: &str) -> String {
 /// and backslash escapes are respected, so a `&` inside a value (a URL, a string) changes nothing.
 /// Every path that reads a raw style attribute goes through this.
 pub fn without_nested_rule(value: &str) -> &str {
+    if !value.contains('&') {
+        return value;
+    }
     let b = value.as_bytes();
     let (mut i, mut depth, mut at_start) = (0, 0usize, true);
     while i < b.len() {
@@ -513,11 +519,8 @@ pub fn scan_block(decls: &mut DeclarationBlock) -> BlockColors {
     scan.out
 }
 
-pub fn scan_style_attr(value: &str) -> BlockColors {
-    match StyleAttribute::parse(value, parser_options()) {
-        Ok(mut a) => scan_block(&mut a.declarations),
-        Err(_) => BlockColors::default(),
-    }
+pub fn parse_style_attr(value: &str) -> Option<StyleAttribute<'_>> {
+    StyleAttribute::parse(value, parser_options()).ok()
 }
 
 // ---------------------------------------------------------------------------
@@ -706,13 +709,20 @@ impl<'i> Visitor<'i> for Recolor {
         let mut out = Vec::with_capacity(old.len());
         for rule in old {
             match rule {
-                CssRule::Media(m) if is_dark_media(&media_query(&m)) => {
-                    self.sender_dark = true;
-                    self.stats.sender_dark_rules_kept += m.rules.0.len() as u32;
-                    if is_plain_dark_media(&media_query(&m)) {
-                        out.extend(m.rules.0);
+                CssRule::Media(m) => {
+                    let query = media_query(&m);
+                    if is_dark_media(&query) {
+                        self.sender_dark = true;
+                        self.stats.sender_dark_rules_kept += m.rules.0.len() as u32;
+                        if is_plain_dark_media(&query) {
+                            out.extend(m.rules.0);
+                        } else {
+                            out.push(CssRule::Media(m));
+                        }
                     } else {
-                        out.push(CssRule::Media(m));
+                        let mut rule = CssRule::Media(m);
+                        self.visit_rule(&mut rule)?;
+                        out.push(rule);
                     }
                 }
                 mut other => {
@@ -743,19 +753,19 @@ impl<'i> Visitor<'i> for Recolor {
             }
             CssRule::Style(s) => {
                 let colors = scan_block(&mut s.declarations);
-                let selectors = s
-                    .selectors
-                    .to_css_string(PrinterOptions::default())
-                    .unwrap_or_default();
-                let compounds: Option<Vec<Compound>> =
-                    selectors.split(',').map(parse_compound).collect();
-                if let Some(selectors) = compounds
-                    && (colors.bg.is_some() || colors.fg.is_some() || colors.image)
-                {
-                    self.simple.push(SimpleRule {
-                        selectors,
-                        colors: colors.clone(),
-                    });
+                if colors.bg.is_some() || colors.fg.is_some() || colors.image {
+                    let selectors = s
+                        .selectors
+                        .to_css_string(PrinterOptions::default())
+                        .unwrap_or_default();
+                    let compounds: Option<Vec<Compound>> =
+                        selectors.split(',').map(parse_compound).collect();
+                    if let Some(selectors) = compounds {
+                        self.simple.push(SimpleRule {
+                            selectors,
+                            colors: colors.clone(),
+                        });
+                    }
                 }
                 if self.mode == Mode::Scan {
                     return Ok(());
@@ -854,8 +864,29 @@ pub fn process_stylesheet(css: &str, mode: Mode) -> SheetResult {
     }
 }
 
+/// Recolours a pre-parsed inline style attribute in the given context (`link`: the element is a
+/// link or inside one).
+pub fn recolor_parsed_style_attr(
+    attr: &mut StyleAttribute<'_>,
+    policy: Policy,
+    ctx_bg: Rgb,
+    ctx_orig_bg: Rgb,
+    image_ctx: bool,
+    link: bool,
+    stats: &mut Stats,
+) -> Option<String> {
+    let mut v = Recolor::new(Mode::Transform(policy), ctx_bg, ctx_orig_bg, image_ctx);
+    v.link = link;
+    let _ = attr.declarations.visit(&mut v);
+    stats.colors_seen += v.stats.colors_seen;
+    stats.colors_rewritten += v.stats.colors_rewritten;
+    stats.fg_contrast_fixes += v.stats.fg_contrast_fixes;
+    attr_html(attr)
+}
+
 /// Recolours an inline style attribute in the given context (`link`: the element is a link or
 /// inside one). Returns the new value and stats.
+#[cfg(test)]
 pub fn recolor_style_attr(
     value: &str,
     policy: Policy,
@@ -865,14 +896,16 @@ pub fn recolor_style_attr(
     link: bool,
     stats: &mut Stats,
 ) -> Option<String> {
-    let mut attr = StyleAttribute::parse(value, parser_options()).ok()?;
-    let mut v = Recolor::new(Mode::Transform(policy), ctx_bg, ctx_orig_bg, image_ctx);
-    v.link = link;
-    let _ = attr.declarations.visit(&mut v);
-    stats.colors_seen += v.stats.colors_seen;
-    stats.colors_rewritten += v.stats.colors_rewritten;
-    stats.fg_contrast_fixes += v.stats.fg_contrast_fixes;
-    attr_html(&attr)
+    let mut attr = parse_style_attr(value)?;
+    recolor_parsed_style_attr(
+        &mut attr,
+        policy,
+        ctx_bg,
+        ctx_orig_bg,
+        image_ctx,
+        link,
+        stats,
+    )
 }
 
 #[cfg(test)]
@@ -1008,7 +1041,7 @@ mod tests {
             (r#"a{b:"\"<x"}"#, r#"a{b:"\"\3c x"}"#),
             (r"a{b:c\\}", r"a{b:c\\}"),
         ] {
-            assert_eq!(html_inert(printed), inert, "{printed}");
+            assert_eq!(html_inert(printed.to_string()), inert, "{printed}");
         }
     }
 
