@@ -1,14 +1,14 @@
 [package]
 name = "mailsanitize"
 description = "HTML email sanitizer: allowlist sanitizing, CSS reprint, dark-mode and high-contrast transforms and an isolated text fallback"
-version = "0.2.9"
+version = "0.2.10"
 edition = "2024"
 rust-version = "1.93.1"
 license = "MIT"
 publish = false
 
 [dependencies]
-ammonia = "=4.2.5"
+ammonia = "=4.2.7"
 html5ever = "=0.40.1"
 lol_html = "2"
 lightningcss = { version = "1.0.0-alpha.68", default-features = false, features = ["visitor"] }
